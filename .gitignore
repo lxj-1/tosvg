@@ -1,0 +1,9 @@
+/target/
+/installer/target/
+/_test_out/
+/_tools/
+/tosvg.exe
+/installer/payload/tosvg.exe
+*.miora
+*.log
+/.workbuddy/

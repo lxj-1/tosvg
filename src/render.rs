@@ -8,10 +8,10 @@ use std::collections::HashSet;
 
 const FS_FACTOR: f64 = 1.32; // cap-height -> font-size factor
 const DEFAULT_LW: f64 = 0.25; // mm, when lineweight is "default"
-/// 对齐/适应文字：目标比自然宽度宽时只做很小的横向拉伸（上限 1.12，避免竖笔画变粗像加粗），
-/// 其余宽度用字间距补齐；目标更窄时整体压缩（笔画变细，接近原图窄字效果）。
-const MAX_TEXT_STRETCH: f64 = 1.12;
-const TEXT_FIT_EPS: f64 = 0.02;
+/// 适应/对齐文字（Fit/Aligned）固定用 Arial 字族并按估算宽度做横向缩放：
+/// Arial / Liberation Sans / Helvetica 字符前进宽度一致，只有这种可预测的度量才能把
+/// 文字精确缩放到 p10→p11 的目标宽度（不依赖 WPS 会忽略的 textLength / letter-spacing）。
+const FIT_FONT: &str = "Arial, 'Liberation Sans', Helvetica, sans-serif";
 /// 渲染线宽上限（mm）：图纸里有 0.35/0.5mm 等加粗线，复制到剪贴板时按屏幕显示的细线统一处理。
 const MAX_STROKE_WIDTH: f64 = 0.25;
 
@@ -1143,7 +1143,6 @@ impl<'a> Renderer<'a> {
         let style = self.dxf.styles.get(e.get(7).unwrap_or("Standard"));
         let wf_ent = e.get_f(41).filter(|v| *v > 0.0);
         let wf = wf_ent.or_else(|| style.map(|s| s.wf)).unwrap_or(1.0);
-        let font = font_family(style);
         let halign = e.get_f(72).unwrap_or(0.0) as i32;
         let valign = e.get_f(73).unwrap_or(0.0) as i32;
         let p10 = (e.get_f(10).unwrap_or(0.0), e.get_f(20).unwrap_or(0.0));
@@ -1200,40 +1199,24 @@ impl<'a> Renderer<'a> {
         }
         let a = xf.pt(anchor_pt.0, anchor_pt.1);
         let dy_local = dy_cap * cap;
-        let mut w_attr = if text_len.is_none() {
-            format!(" scale({} 1)", fmt(eff_wf))
-        } else {
-            String::new()
-        };
-        // 对齐/适应文字：需要把文字排到 p10→p11 的指定宽度内。
-        // 不能用横向缩放来拉宽：SVG 轮廓字体横向拉伸会把竖笔画一起拉粗，看起来像加粗。
-        // 目标更宽时只用 lengthAdjust="spacing" 拉开字间距；目标更窄时整体压缩（笔画变细）。
-        let mut tl_attr = String::new();
+        let mut w_attr = format!(" scale({} 1)", fmt(eff_wf));
+        // 对齐/适应文字（72=3/5）：需要把文字排到 p10→p11 的指定宽度内。
+        // 不用 textLength / letter-spacing：WPS 等只认基础 SVG 的渲染器会忽略它们，
+        // 退回到字体的自然宽度（比 CAD 的窄字宽很多）就会冲出表格/边框。
+        // 这里统一用 transform 里的横向缩放把宽度精确压/拉到目标宽度——任何 SVG 渲染器都支持；
+        // 字族固定成 Arial（Liberation Sans / Helvetica 度量一致），宽度估算才与实际渲染吻合。
+        let mut font = font_family(style);
         if let Some(l) = text_len {
             let nat = est_width(&text, fs);
             if nat > 1e-9 {
-                let ratio = l / nat;
-                if ratio > 1.0 + TEXT_FIT_EPS {
-                    let kx = ratio.min(MAX_TEXT_STRETCH);
-                    let n = text.chars().count().max(1) as f64;
-                    let ls = (l / kx - nat) / n;
-                    if (kx - 1.0).abs() > 1e-4 {
-                        w_attr = format!(" scale({} 1)", fmt(kx));
-                    }
-                    if ls > 1e-6 {
-                        tl_attr = format!(" letter-spacing=\"{}\"", fmt(ls));
-                    }
-                } else if ratio < 1.0 - TEXT_FIT_EPS {
-                    tl_attr = format!(
-                        " textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"",
-                        fmt(l)
-                    );
-                }
+                let sx = l / nat;
+                w_attr = format!(" scale({} 1)", fmt(sx));
+                font = FIT_FONT.to_string();
             }
         }
         let fw = font_weight_attr(&font);
         self.body.push_str(&format!(
-            "<text transform=\"translate({} {}) rotate({}) translate(0 {}){}\" font-family=\"{}\"{} font-size=\"{}\" fill=\"{}\" text-anchor=\"{}\" xml:space=\"preserve\"{}>{}</text>\n",
+            "<text transform=\"translate({} {}) rotate({}) translate(0 {}){}\" font-family=\"{}\"{} font-size=\"{}\" fill=\"{}\" text-anchor=\"{}\" xml:space=\"preserve\">{}</text>\n",
             fmt(a.0),
             fmt(-a.1),
             fmt(-rot),
@@ -1244,7 +1227,6 @@ impl<'a> Renderer<'a> {
             fmt(fs),
             st.color.hex(),
             anchor,
-            tl_attr,
             esc(&text)
         ));
         // bounds estimate
@@ -1285,10 +1267,14 @@ impl<'a> Renderer<'a> {
         if h <= 0.0 {
             return;
         }
+        let style = self.dxf.styles.get(e.get(7).unwrap_or("Standard"));
+        // MTEXT 的组码 41 是参考矩形宽度，宽度因子只能来自文字样式的 41（STYLE 表），
+        // 和 TEXT 一样必须用横向缩放体现（例如「研发标准」样式宽度因子 0.7）。
+        let mwf = style.map(|s| s.wf).filter(|v| *v > 0.0).unwrap_or(1.0);
         let base_fs_local = h * FS_FACTOR;
         let chars = parse_mtext_chars(&raw, h);
         let width = e.get_f(41).unwrap_or(0.0);
-        let lines = wrap_mchars(&chars, base_fs_local, width);
+        let lines = wrap_mchars(&chars, base_fs_local, width, mwf);
         let n = lines.len();
         let spacing = e.get_f(44).filter(|v| *v > 0.0).unwrap_or(1.0);
         let lh = h * 5.0 / 3.0 * spacing;
@@ -1312,7 +1298,6 @@ impl<'a> Renderer<'a> {
         let down = (rr.sin(), -rr.cos());
         let mx = e.get_f(10).unwrap_or(0.0);
         let my = e.get_f(20).unwrap_or(0.0);
-        let style = self.dxf.styles.get(e.get(7).unwrap_or("Standard"));
         let font = font_family(style);
         let scale = xf.scale_abs();
         let fs_final = base_fs_local * scale;
@@ -1320,7 +1305,7 @@ impl<'a> Renderer<'a> {
         for (li, line) in lines.iter().enumerate() {
             let w_local: f64 = line
                 .iter()
-                .map(|c| em_width(c.ch) * base_fs_local * c.hs)
+                .map(|c| em_width(c.ch) * base_fs_local * c.hs * mwf)
                 .sum();
             let lx0 = match hgrp {
                 0 => 0.0,
@@ -1374,11 +1359,17 @@ impl<'a> Renderer<'a> {
                 i = j;
             }
             let fw = font_weight_attr(&font);
+            let wf_attr = if (mwf - 1.0).abs() > 1e-4 {
+                format!(" scale({} 1)", fmt(mwf))
+            } else {
+                String::new()
+            };
             self.body.push_str(&format!(
-                "<text transform=\"translate({} {}) rotate({})\" font-family=\"{}\"{} font-size=\"{}\" fill=\"{}\" xml:space=\"preserve\">{}</text>\n",
+                "<text transform=\"translate({} {}) rotate({}){}\" font-family=\"{}\"{} font-size=\"{}\" fill=\"{}\" xml:space=\"preserve\">{}</text>\n",
                 fmt(a.0),
                 fmt(-a.1),
                 fmt(-rot_final),
+                wf_attr,
                 font,
                 fw,
                 fmt(fs_final),
@@ -1591,7 +1582,9 @@ impl<'a> Renderer<'a> {
         if h < 1e-6 {
             h = 1.0;
         }
-        let pad = (w.max(h) * 0.02).max(1.5);
+        // 画布只在包围盒外留极窄的出血边（约 0.2%，最多 0.5 mm 起），避免笔画被裁掉，
+        // 不再留 2%（600 mm 图纸四边各 12 mm）的大白边。
+        let pad = (w.max(h) * 0.002).max(0.5);
         let minx = self.bminx - pad;
         let miny = self.bminy - pad;
         let vw = w + 2.0 * pad;
@@ -1904,7 +1897,7 @@ fn decode_mchars(input: Vec<MChar>) -> Vec<MChar> {
     out
 }
 
-fn wrap_mchars(chars: &[MChar], base_fs: f64, width: f64) -> Vec<Vec<MChar>> {
+fn wrap_mchars(chars: &[MChar], base_fs: f64, width: f64, wf: f64) -> Vec<Vec<MChar>> {
     let mut paras: Vec<Vec<MChar>> = vec![Vec::new()];
     for c in chars {
         if c.ch == '\n' {
@@ -1923,7 +1916,7 @@ fn wrap_mchars(chars: &[MChar], base_fs: f64, width: f64) -> Vec<Vec<MChar>> {
         let mut cur_w = 0.0f64;
         let mut last_space: Option<usize> = None;
         for c in para {
-            let w = em_width(c.ch) * base_fs * c.hs;
+            let w = em_width(c.ch) * base_fs * c.hs * wf;
             if !cur.is_empty() && cur_w + w > width * 1.001 {
                 if let Some(sp) = last_space {
                     if sp > 0 {
@@ -1938,7 +1931,7 @@ fn wrap_mchars(chars: &[MChar], base_fs: f64, width: f64) -> Vec<Vec<MChar>> {
                 }
                 cur_w = cur
                     .iter()
-                    .map(|z| em_width(z.ch) * base_fs * z.hs)
+                    .map(|z| em_width(z.ch) * base_fs * z.hs * wf)
                     .sum();
                 last_space = cur.iter().rposition(|z| z.ch == ' ');
                 if c.ch == ' ' && cur.is_empty() {
